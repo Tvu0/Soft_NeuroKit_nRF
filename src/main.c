@@ -1,76 +1,134 @@
+/*
+ * Soft NeuroKit — ADS1299 dual-channel EEG-style BENCH acquisition
+ *
+ * CH3 and CH4: normal inputs, PGA gain 24, shared SRB1 reference.
+ * 250 SPS, 0.1 Hz high-pass + 50 Hz low-pass, threaded SPI, BLE.
+ *
+ * BENCH / SIMULATED INPUTS ONLY. The TI ADS1299EEG-FE EVM is not
+ * approved for direct connection to a person. A human-connected
+ * device needs separately validated isolation, electrode protection,
+ * bias drive, and electrical-safety design.
+ *
+ * For the unipolar EVM setup, confirm the hardware reference
+ * routing and valid input common-mode before connecting any source.
+ */
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 
 #include <stdint.h>
 #include <stddef.h>
-#include <math.h>
 #include <errno.h>
+#include <stdbool.h>
 
 #include "ads1299.h"
 #include "ble.h"
 
-/*
- * ECG acquisition settings.
- */
-#define ADS_SAMPLE_RATE_HZ       500
-#define ADS_NOTCH_FREQ_HZ        60.0f
+#define ADS_SAMPLE_RATE_HZ          250U
+#define ADS_VREF_VOLTS              4.5
+#define ADS_GAIN                    24.0
+#define ADS_FULL_SCALE              8388607.0
+
+#define PRINT_EVERY_N_SAMPLES       25U
+#define TIMING_REPORT_SAMPLES       250U
+#define DRDY_TIMEOUT_MS             20
+
+/* ADS1299 setup for a dual-channel, shared-reference bench test. */
+#define ADS_CFG1_250_SPS            0x96
+#define ADS_CFG2_NORMAL             0xC0
+#define ADS_CFG3_REF_BUFFER_ON      0xE0  /* Bias amplifier OFF */
+#define ADS_CH_GAIN24_NORMAL        0x60
+#define ADS_CH_POWERDOWN_SHORTED    0x81
+#define ADS_MISC1_SRB1_ENABLE      0x20
+#define ADS_BIAS_SENS_DISABLED      0x00
 
 /*
- * Print every N samples.
+ * Butterworth EEG filter at 250 samples/second (Fs = 250 Hz).
+ * Two cascaded 2nd-order IIR sections:
+ *   - 0.1 Hz Butterworth high-pass: attenuates DC and very slow drift.
+ *   - 50 Hz Butterworth low-pass: attenuates higher-frequency noise.
+ * The cascade is fourth order overall, but is not the same as a directly
+ * designed fourth-order Butterworth band-pass filter.
  *
- * Printing every sample at 500 SPS can slow down BLE streaming.
- * Set to 1 for full debug output.
- * Set to 10 or 50 for smoother BLE streaming.
+ * Coefficients are precomputed for Fs=250 Hz with bilinear transformation.
+ * Each section uses: y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2]
+ *                          - a1*y[n-1] - a2*y[n-2].
+ * Changing the sampling rate or cutoff frequencies requires new coefficients.
+ * The filters operate on converted microvolts; BLE still sends RAW counts.
+ * Filtering and local RMS measurements run before BLE queueing.
  */
-#define PRINT_EVERY_N_SAMPLES    1
-
-/*
- * ADS1299 voltage conversion:
- *
- * voltage = raw_count * VREF / (gain * (2^23 - 1))
- *
- * This ECG bring-up uses gain 6 because gain 24 saturated too easily.
- */
-#define ADS_VREF_VOLTS           4.5f
-#define ADS_CH3_GAIN             6.0f
-#define ADS_24BIT_FULL_SCALE     8388607.0f
-
-/*
- * CHxSET values.
- *
- * 0x00 = gain 6, normal electrode input
- * 0x01 = gain 6, input shorted
- * 0x60 = gain 24, normal electrode input
- * 0x61 = gain 24, input shorted
- * 0x81 = channel powered down, input shorted
- */
-#define ADS_CH3_GAIN6_NORMAL_INPUT    0x00
-#define ADS_CH_POWERDOWN_SHORTED      0x81
-
-/*
- * ADS1299 frame:
- *
- * 3 status bytes + 8 channels * 3 bytes = 27 bytes
- *
- * CH3 is:
- *   frame[9], frame[10], frame[11]
- */
-static uint8_t frame[27];
+typedef struct {
+    double x1, x2;
+    double y1, y2;
+} eeg_biquad_t;
 
 typedef struct {
-    float b0;
-    float b1;
-    float b2;
-    float a1;
-    float a2;
+    eeg_biquad_t highpass;
+    eeg_biquad_t lowpass;
+    bool initialized;
+    double baseline_uv;
+} eeg_filter_t;
 
-    float x1;
-    float x2;
-    float y1;
-    float y2;
-} biquad_t;
+static eeg_filter_t ch3_filter;
+static eeg_filter_t ch4_filter;
 
-static biquad_t notch60;
+/* Second-order Butterworth high-pass, 0.1 Hz, Fs = 250 Hz. */
+static const double hp_b0 =  0.998224425025;
+static const double hp_b1 = -1.996448850050;
+static const double hp_b2 =  0.998224425025;
+static const double hp_a1 = -1.996445697381;
+static const double hp_a2 =  0.996452002719;
+
+/* Second-order Butterworth low-pass, 50 Hz, Fs = 250 Hz. */
+static const double lp_b0 =  0.206572083826;
+static const double lp_b1 =  0.413144167652;
+static const double lp_b2 =  0.206572083826;
+static const double lp_a1 = -0.369527377351;
+static const double lp_a2 =  0.195815712656;
+
+static void eeg_filter_reset(eeg_filter_t *filter)
+{
+    *filter = (eeg_filter_t){0};
+}
+
+static double adc_raw_to_uv(int32_t raw)
+{
+    return ((double)raw * (double)ADS_VREF_VOLTS * 1000000.0) /
+           ((double)ADS_GAIN * (double)ADS_FULL_SCALE);
+}
+
+static double biquad_step(eeg_biquad_t *s, double x,
+                          double b0, double b1, double b2,
+                          double a1, double a2)
+{
+    double y = b0*x + b1*s->x1 + b2*s->x2
+                  - a1*s->y1 - a2*s->y2;
+    s->x2 = s->x1;
+    s->x1 = x;
+    s->y2 = s->y1;
+    s->y1 = y;
+    return y;
+}
+
+static double eeg_filter_step(eeg_filter_t *filter, double input_uv)
+{
+    if (!filter->initialized) {
+        /* Subtract startup baseline before the high-pass section to avoid
+         * a multi-volt transient from large input DC offsets. */
+        filter->baseline_uv = input_uv;
+        filter->initialized = true;
+    }
+    double centered = input_uv - filter->baseline_uv;
+    double hp = biquad_step(&filter->highpass, centered,
+                            hp_b0, hp_b1, hp_b2, hp_a1, hp_a2);
+    return biquad_step(&filter->lowpass, hp,
+                        lp_b0, lp_b1, lp_b2, lp_a1, lp_a2);
+}
+
+static int32_t round_uv_to_int(double value)
+{
+    return (int32_t)(value >= 0.0 ? value + 0.5 : value - 0.5);
+}
 
 static int32_t sign_extend_24(uint8_t b0, uint8_t b1, uint8_t b2)
 {
@@ -79,307 +137,384 @@ static int32_t sign_extend_24(uint8_t b0, uint8_t b1, uint8_t b2)
                     ((int32_t)b2);
 
     if (value & 0x800000) {
-        value |= 0xFF000000;
+        value |= (int32_t)0xFF000000;
     }
-
     return value;
 }
 
-static int32_t raw_to_microvolts_int(int32_t raw)
-{
-    float volts = ((float)raw * ADS_VREF_VOLTS) /
-                  (ADS_CH3_GAIN * ADS_24BIT_FULL_SCALE);
-
-    return (int32_t)(volts * 1000000.0f);
-}
-
-/*
- * 60 Hz notch filter.
- *
- * fs = 500 Hz
- * f0 = 60 Hz
- * Q = 30 gives a reasonably narrow notch.
+/* DRDY events come from the GPIO ISR registered by ads1299.c.
+ * Timestamp is captured in the ISR, not after thread wake-up.
  */
-static void biquad_notch_init(biquad_t *filt, float fs_hz, float f0_hz, float q)
+/* Timing statistics are only diagnostics; rejected frames do not count. */
+static uint32_t previous_edge_cycles;
+static bool have_previous_edge;
+static uint64_t timing_sum_us;
+static uint32_t timing_min_us, timing_max_us, timing_intervals;
+static uint32_t timing_suspected_gaps;
+
+static void timing_reset(void)
 {
-    float w0 = 2.0f * 3.14159265358979323846f * f0_hz / fs_hz;
-    float c = cosf(w0);
-    float s = sinf(w0);
-    float alpha = s / (2.0f * q);
-
-    float b0 = 1.0f;
-    float b1 = -2.0f * c;
-    float b2 = 1.0f;
-    float a0 = 1.0f + alpha;
-    float a1 = -2.0f * c;
-    float a2 = 1.0f - alpha;
-
-    filt->b0 = b0 / a0;
-    filt->b1 = b1 / a0;
-    filt->b2 = b2 / a0;
-    filt->a1 = a1 / a0;
-    filt->a2 = a2 / a0;
-
-    filt->x1 = 0.0f;
-    filt->x2 = 0.0f;
-    filt->y1 = 0.0f;
-    filt->y2 = 0.0f;
+    previous_edge_cycles = 0;
+    have_previous_edge = false;
+    timing_sum_us = 0;
+    timing_min_us = UINT32_MAX;
+    timing_max_us = 0;
+    timing_intervals = 0;
+    timing_suspected_gaps = 0;
 }
 
-static int32_t biquad_process_int_uv(biquad_t *filt, int32_t x_int)
+static void timing_record(uint32_t edge_cycles)
 {
-    float x = (float)x_int;
-
-    float y = filt->b0 * x +
-              filt->b1 * filt->x1 +
-              filt->b2 * filt->x2 -
-              filt->a1 * filt->y1 -
-              filt->a2 * filt->y2;
-
-    filt->x2 = filt->x1;
-    filt->x1 = x;
-
-    filt->y2 = filt->y1;
-    filt->y1 = y;
-
-    return (int32_t)y;
-}
-
-/*
- * DRDY is active-low.
- *
- * This tries to wait for a fresh DRDY falling edge.
- * If DRDY stays low on the eval board, the caller falls back to a 2 ms delay,
- * which approximates 500 SPS.
- */
-static int wait_for_drdy_falling_edge(int timeout_ms)
-{
-    int elapsed_us = 0;
-    int timeout_us = timeout_ms * 1000;
-
-    /*
-     * Wait for DRDY to go high first.
-     */
-    while (ads1299_get_drdy_raw() == 0) {
-        k_usleep(100);
-        elapsed_us += 100;
-
-        if (elapsed_us >= timeout_us) {
-            return -1;
-        }
+    if (have_previous_edge) {
+        /* Unsigned subtraction handles 32-bit cycle-counter wraparound. */
+        uint32_t elapsed_cycles = edge_cycles - previous_edge_cycles;
+        uint32_t us = k_cyc_to_us_floor32(elapsed_cycles);
+        timing_sum_us += us;
+        if (us < timing_min_us) timing_min_us = us;
+        if (us > timing_max_us) timing_max_us = us;
+        timing_intervals++;
+        if (us > 6000U) timing_suspected_gaps++;
     }
+    previous_edge_cycles = edge_cycles;
+    have_previous_edge = true;
+}
 
-    /*
-     * Then wait for DRDY to go low.
-     */
-    while (ads1299_get_drdy_raw() == 1) {
-        k_usleep(100);
-        elapsed_us += 100;
-
-        if (elapsed_us >= timeout_us) {
-            return -2;
-        }
-    }
-
-    return 0;
+static void timing_report(void)
+{
+    if (timing_intervals == 0) return;
+    printk("DRDY timing: avg=%u us min=%u us max=%u us, intervals=%u, >6ms gaps=%u (target 4000 us)\n",
+           (unsigned int)(timing_sum_us / timing_intervals),
+           (unsigned int)timing_min_us,
+           (unsigned int)timing_max_us,
+           (unsigned int)timing_intervals,
+           (unsigned int)timing_suspected_gaps);
+    timing_sum_us = 0;
+    timing_min_us = UINT32_MAX;
+    timing_max_us = 0;
+    timing_intervals = 0;
+    timing_suspected_gaps = 0;
 }
 
 /*
- * Configure ADS1299 for CH3 ECG:
- *
- *   500 SPS
- *   CH3 only
- *   gain 6
- *   normal electrode input
- *   BIAS enabled from CH3P and CH3N
- *   lead-off disabled for bring-up
- *
- * Electrode setup:
- *   CH3P -> left wrist
- *   CH3N -> right wrist
- *   BIAS -> third electrode connected to BIAS on JP25 or GND?
- *
+ * Configure both channels for gain-24 normal inputs referenced to SRB1.
+ * The bias amplifier and lead-off current sources remain disabled.
+ * Register settings do not provide electrode safety or analog biasing.
  */
-static int configure_ads1299_ch3_ecg_500sps_bias(void)
+static int configure_ads1299_ch34(void)
 {
     int err;
-    uint8_t check = 0;
+    uint8_t check;
+
+    const struct {
+        uint8_t reg;
+        uint8_t value;
+        const char *name;
+    } settings[] = {
+        { ADS_REG_CONFIG3,    ADS_CFG3_REF_BUFFER_ON,   "CONFIG3" },
+        { ADS_REG_CONFIG1,    ADS_CFG1_250_SPS,        "CONFIG1" },
+        { ADS_REG_CONFIG2,    ADS_CFG2_NORMAL,         "CONFIG2" },
+        { ADS_REG_CH1SET,     ADS_CH_POWERDOWN_SHORTED,"CH1SET" },
+        { ADS_REG_CH2SET,     ADS_CH_POWERDOWN_SHORTED,"CH2SET" },
+        { ADS_REG_CH3SET,     ADS_CH_GAIN24_NORMAL,    "CH3SET" },
+        { ADS_REG_CH4SET,     ADS_CH_GAIN24_NORMAL,    "CH4SET" },
+        { ADS_REG_CH5SET,     ADS_CH_POWERDOWN_SHORTED,"CH5SET" },
+        { ADS_REG_CH6SET,     ADS_CH_POWERDOWN_SHORTED,"CH6SET" },
+        { ADS_REG_CH7SET,     ADS_CH_POWERDOWN_SHORTED,"CH7SET" },
+        { ADS_REG_CH8SET,     ADS_CH_POWERDOWN_SHORTED,"CH8SET" },  
+        { ADS_REG_LOFF,       0x00,                    "LOFF" },
+        { ADS_REG_LOFF_SENSP, 0x00,                    "LOFF_SENSP" },
+        { ADS_REG_LOFF_SENSN, 0x00,                    "LOFF_SENSN" },
+        { ADS_REG_LOFF_FLIP,  0x00,                    "LOFF_FLIP" },
+        { ADS_REG_MISC1,      ADS_MISC1_SRB1_ENABLE,  "MISC1" },
+        { ADS_REG_BIAS_SENSP, ADS_BIAS_SENS_DISABLED,  "BIAS_SENSP" },
+        { ADS_REG_BIAS_SENSN, ADS_BIAS_SENS_DISABLED,  "BIAS_SENSN" },
+    };
 
     err = ads1299_send_command(ADS_CMD_SDATAC);
-    if (err) {
-        printk("SDATAC failed: %d\n", err);
-        return err;
-    }
-
+    if (err) return err;
     k_msleep(5);
 
-    /*
-     * CONFIG1 = 0x95 sets 500 SPS.
-     */
-    err = ads1299_write_reg(ADS_REG_CONFIG1, 0x95);
-    if (err) {
-        printk("CONFIG1 write failed: %d\n", err);
-        return err;
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        const uint8_t reg = settings[i].reg;
+        err = ads1299_write_reg(reg, settings[i].value);
+        if (err) {
+            printk("ADS1299 write %s (0x%02X) failed: %d\\n",
+                   settings[i].name, (unsigned int)reg, err);
+            return err;
+        }
+        if (reg == ADS_REG_CONFIG3) {
+            k_msleep(20); /* Internal reference settling. */
+        }
     }
 
-    /*
-     * Power down unused channels.
-     */
-    err = ads1299_write_reg(ADS_REG_CH1SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    err = ads1299_write_reg(ADS_REG_CH2SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    /*
-     * CH3 active, gain 6, normal electrode input.
-     */
-    err = ads1299_write_reg(ADS_REG_CH3SET, ADS_CH3_GAIN6_NORMAL_INPUT);
-    if (err) return err;
-
-    err = ads1299_write_reg(ADS_REG_CH4SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    err = ads1299_write_reg(ADS_REG_CH5SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    err = ads1299_write_reg(ADS_REG_CH6SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    err = ads1299_write_reg(ADS_REG_CH7SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    err = ads1299_write_reg(ADS_REG_CH8SET, ADS_CH_POWERDOWN_SHORTED);
-    if (err) return err;
-
-    /*
-     * Disable lead-off during early testing.
-     */
-    ads1299_write_reg(ADS_REG_LOFF,       0x00);
-    ads1299_write_reg(ADS_REG_LOFF_SENSP, 0x00);
-    ads1299_write_reg(ADS_REG_LOFF_SENSN, 0x00);
-    ads1299_write_reg(ADS_REG_LOFF_FLIP,  0x00);
-
-    /*
-     * Enable BIAS sensing from CH3P and CH3N.
-     *
-     * Bit 2 corresponds to channel 3.
-     */
-    ads1299_write_reg(ADS_REG_BIAS_SENSP, 0x04);
-    ads1299_write_reg(ADS_REG_BIAS_SENSN, 0x04);
-
-    /*
-     * Keep SRB/common-reference routing disabled for this simple differential test.
-     */
-    ads1299_write_reg(ADS_REG_MISC1, 0x00);
-
-    /*
-     * Verify key settings.
-     */
-    ads1299_read_reg(ADS_REG_CONFIG1, &check);
-    printk("CONFIG1 after 500SPS write = 0x%02X\n", check);
-
-    ads1299_read_reg(ADS_REG_CH3SET, &check);
-    printk("CH3SET = 0x%02X\n", check);
-
-    ads1299_read_reg(ADS_REG_BIAS_SENSP, &check);
-    printk("BIAS_SENSP = 0x%02X\n", check);
-
-    ads1299_read_reg(ADS_REG_BIAS_SENSN, &check);
-    printk("BIAS_SENSN = 0x%02X\n", check);
-
-    ads1299_read_reg(ADS_REG_LOFF, &check);
-    printk("LOFF = 0x%02X\n", check);
-
+    /* Verify the critical operating registers. */
+    const uint8_t critical[] = {
+        ADS_REG_CONFIG1, ADS_REG_CONFIG2, ADS_REG_CONFIG3,
+        ADS_REG_CH3SET, ADS_REG_CH4SET, ADS_REG_MISC1,
+        ADS_REG_BIAS_SENSP, ADS_REG_BIAS_SENSN
+    };
+    for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); ++i) {
+        uint8_t reg = critical[i];
+        for (size_t j = 0; j < sizeof(settings) / sizeof(settings[0]); ++j) {
+            if (settings[j].reg != reg) continue;
+            err = ads1299_read_reg(reg, &check);
+            if (err) return err;
+            if (check != settings[j].value) {
+                printk("%s mismatch: read=0x%02X expected=0x%02X\\n",
+                       settings[j].name, (unsigned int)check,
+                       (unsigned int)settings[j].value);
+                return -EIO;
+            }
+            printk("RREG reg=0x%02X value=0x%02X\\n",
+                   (unsigned int)reg, (unsigned int)check);
+            break;
+        }
+    }
+    printk("ADS BENCH EEG: CH3/CH4 normal gain 24, SRB1 enabled, bias amp OFF\\n");
     return 0;
 }
 
+
 /*
- * Read one CH3 sample.
+ * Acquisition architecture:
+ *   GPIO ISR -> DRDY semaphore -> high-priority SPI thread
+ *   -> Butterworth + RMS window -> Zephyr message queue -> BLE consumer.
  *
- * Output:
- *   ch3_raw_out         = signed 24-bit ADS1299 ADC count
- *   ch3_filtered_uv_out = CH3 converted to microvolts after 60 Hz notch
+ * The ISR does not read SPI. The acquisition thread does not perform BLE
+ * notifications or printk on individual samples.
  */
-static int read_ch3_sample(int32_t *ch3_raw_out, int32_t *ch3_filtered_uv_out)
+typedef struct {
+    int32_t ch3_raw;
+    int32_t ch4_raw;
+    int32_t ch3_filtered_uv;
+    int32_t ch4_filtered_uv;
+    uint32_t edge_cycles;
+    uint32_t sequence;
+} eeg_sample_t;
+
+#define EEG_QUEUE_LENGTH 256
+K_MSGQ_DEFINE(eeg_queue, sizeof(eeg_sample_t), EEG_QUEUE_LENGTH, 4);
+K_SEM_DEFINE(acquisition_start_sem, 0, 1);
+K_SEM_DEFINE(acquisition_stopped_sem, 0, 1);
+
+static atomic_t acquisition_enabled;
+static atomic_t acquisition_attempts;
+static atomic_t acquisition_valid;
+static atomic_t acquisition_invalid;
+static atomic_t acquisition_other_errors;
+static atomic_t acquisition_queue_drops;
+
+/* 0.1 Hz takes 10 s/cycle. Ignore the first 20 s of filter startup,
+ * then compute DC-removed RMS in nonoverlapping 20-second windows.
+ * Measurements are made on EVERY valid SPI frame, even if BLE drops data.
+ * The diagnostic values are rounded microvolts, with integer-only prints.
+ */
+#define RMS_WARMUP_SAMPLES  (20U * ADS_SAMPLE_RATE_HZ)
+#define RMS_WINDOW_SAMPLES  (20U * ADS_SAMPLE_RATE_HZ)
+typedef struct {
+    double mean;
+    double m2;
+} rms_acc_t;
+static rms_acc_t rms_ch3_raw, rms_ch3_filtered;
+static rms_acc_t rms_ch4_raw, rms_ch4_filtered;
+static uint32_t rms_sample_count;
+static uint32_t rms_total_count;
+static atomic_t rms_report_number;
+static atomic_t rms_ch3_raw_uv, rms_ch3_filtered_uv;
+static atomic_t rms_ch4_raw_uv, rms_ch4_filtered_uv;
+
+static void rms_push(rms_acc_t *a, double x, uint32_t n)
 {
-    int err;
+    double delta = x - a->mean;
+    a->mean += delta / (double)n;
+    a->m2 += delta * (x - a->mean);
+}
 
-    if (ch3_raw_out == NULL || ch3_filtered_uv_out == NULL) {
-        return -EINVAL;
+/* Avoid a math-library link dependency on the embedded target. */
+static double rms_sqrt(double x)
+{
+    if (x <= 0.0) return 0.0;
+    double y = x > 1.0 ? x : 1.0;
+    for (int i = 0; i < 32; ++i) y = 0.5 * (y + x / y);
+    return y;
+}
+
+static int32_t rms_value_uv(const rms_acc_t *a, uint32_t n)
+{
+    return round_uv_to_int(rms_sqrt(a->m2 / (double)n));
+}
+
+static void rms_update(double ch3_raw, double ch3_f,
+                       double ch4_raw, double ch4_f)
+{
+    rms_total_count++;
+    if (rms_total_count <= RMS_WARMUP_SAMPLES) return;
+    uint32_t n = ++rms_sample_count;
+    rms_push(&rms_ch3_raw, ch3_raw, n);
+    rms_push(&rms_ch3_filtered, ch3_f, n);
+    rms_push(&rms_ch4_raw, ch4_raw, n);
+    rms_push(&rms_ch4_filtered, ch4_f, n);
+    if (n == RMS_WINDOW_SAMPLES) {
+        atomic_set(&rms_ch3_raw_uv, rms_value_uv(&rms_ch3_raw, n));
+        atomic_set(&rms_ch3_filtered_uv, rms_value_uv(&rms_ch3_filtered, n));
+        atomic_set(&rms_ch4_raw_uv, rms_value_uv(&rms_ch4_raw, n));
+        atomic_set(&rms_ch4_filtered_uv, rms_value_uv(&rms_ch4_filtered, n));
+        atomic_inc(&rms_report_number); /* Publish snapshot last. */
+        rms_ch3_raw = (rms_acc_t){0};
+        rms_ch3_filtered = (rms_acc_t){0};
+        rms_ch4_raw = (rms_acc_t){0};
+        rms_ch4_filtered = (rms_acc_t){0};
+        rms_sample_count = 0;
     }
+}
 
-    err = wait_for_drdy_falling_edge(1000);
+static void rms_reset(void)
+{
+    rms_ch3_raw = (rms_acc_t){0};
+    rms_ch3_filtered = (rms_acc_t){0};
+    rms_ch4_raw = (rms_acc_t){0};
+    rms_ch4_filtered = (rms_acc_t){0};
+    rms_sample_count = 0;
+    rms_total_count = 0;
+    atomic_set(&rms_report_number, 0);
+}
 
-    if (err) {
-        /*
-         * Fallback timing:
-         * 2 ms approximates 500 SPS.
-         */
-        k_msleep(2);
-    }
 
-    err = ads1299_read_data_frame(frame, sizeof(frame));
-    if (err) {
-        return err;
-    }
+static int read_ch34_sample(int32_t *ch3, int32_t *ch4,
+                            uint32_t *edge_cycles)
+{
+    uint8_t rx[27];
+    int err = ads1299_wait_drdy_event(DRDY_TIMEOUT_MS, edge_cycles);
+    if (err) return err;
 
-    /*
-     * CH3 is bytes 9, 10, 11 in the 27-byte ADS1299 frame.
-     */
-    int32_t ch3_raw = sign_extend_24(frame[9], frame[10], frame[11]);
-    int32_t ch3_uv = raw_to_microvolts_int(ch3_raw);
-    int32_t ch3_notched_uv = biquad_process_int_uv(&notch60, ch3_uv);
+    err = ads1299_read_data_frame(rx, sizeof(rx));
+    if (err) return err;
+    if ((rx[0] & 0xF0U) != 0xC0U) return -EIO;
 
-    *ch3_raw_out = ch3_raw;
-    *ch3_filtered_uv_out = ch3_notched_uv;
-
+    *ch3 = sign_extend_24(rx[9], rx[10], rx[11]);
+    *ch4 = sign_extend_24(rx[12], rx[13], rx[14]);
     return 0;
+}
+
+static void acquisition_thread(void *a, void *b, void *c)
+{
+    ARG_UNUSED(a);
+    ARG_UNUSED(b);
+    ARG_UNUSED(c);
+
+    while (1) {
+        k_sem_take(&acquisition_start_sem, K_FOREVER);
+        uint32_t sequence = 0;
+
+        while (atomic_get(&acquisition_enabled) != 0) {
+            eeg_sample_t sample = {0};
+            int err = read_ch34_sample(&sample.ch3_raw,
+                                       &sample.ch4_raw,
+                                       &sample.edge_cycles);
+            /* STOP may have arrived during the bounded DRDY wait. */
+            if (atomic_get(&acquisition_enabled) == 0) break;
+
+            atomic_inc(&acquisition_attempts);
+            if (err == -EIO) {
+                atomic_inc(&acquisition_invalid);
+                continue;
+            }
+            if (err != 0) {
+                atomic_inc(&acquisition_other_errors);
+                continue;
+            }
+            atomic_inc(&acquisition_valid);
+            timing_record(sample.edge_cycles);
+            sample.sequence = sequence++;
+            double raw3 = adc_raw_to_uv(sample.ch3_raw);
+            double raw4 = adc_raw_to_uv(sample.ch4_raw);
+            double filtered3 = eeg_filter_step(&ch3_filter, raw3);
+            double filtered4 = eeg_filter_step(&ch4_filter, raw4);
+            sample.ch3_filtered_uv = round_uv_to_int(filtered3);
+            sample.ch4_filtered_uv = round_uv_to_int(filtered4);
+            rms_update(raw3, filtered3, raw4, filtered4);
+            if (k_msgq_put(&eeg_queue, &sample, K_NO_WAIT) != 0) {
+                /* Never block ADC acquisition behind slow BLE. */
+                atomic_inc(&acquisition_queue_drops);
+            }
+        }
+        k_sem_give(&acquisition_stopped_sem);
+    }
+}
+
+/* Preemptive priority 2. Main loop is explicitly lowered to priority 5. */
+K_THREAD_DEFINE(acquisition_tid, 2048, acquisition_thread,
+                NULL, NULL, NULL, 2, 0, 0);
+
+static void report_acquisition_stats(void)
+{
+    printk("ACQ stats: attempts=%u valid=%u invalid=%u other=%u queue_drop=%u "
+           "ISR_edges=%u coalesced=%u queued=%u\n",
+           (unsigned int)atomic_get(&acquisition_attempts),
+           (unsigned int)atomic_get(&acquisition_valid),
+           (unsigned int)atomic_get(&acquisition_invalid),
+           (unsigned int)atomic_get(&acquisition_other_errors),
+           (unsigned int)atomic_get(&acquisition_queue_drops),
+           (unsigned int)ads1299_drdy_edge_count(),
+           (unsigned int)ads1299_drdy_overflow_count(),
+           (unsigned int)k_msgq_num_used_get(&eeg_queue));
+}
+
+static void clear_acquisition_stats(void)
+{
+    atomic_set(&acquisition_attempts, 0);
+    atomic_set(&acquisition_valid, 0);
+    atomic_set(&acquisition_invalid, 0);
+    atomic_set(&acquisition_other_errors, 0);
+    atomic_set(&acquisition_queue_drops, 0);
 }
 
 static int start_ads_streaming(void)
 {
     int err;
+    printk("Starting ADS1299 CH3/CH4 gain-24 bench acquisition...\n");
+    eeg_filter_reset(&ch3_filter);
+    eeg_filter_reset(&ch4_filter);
+    rms_reset();
+    timing_reset();
+    k_msgq_purge(&eeg_queue);
+    clear_acquisition_stats();
 
-    printk("Starting ADS1299 CH3 ECG streaming...\n");
-
-    /*
-     * Reset filter state each time streaming starts.
-     */
-    biquad_notch_init(&notch60,
-                      (float)ADS_SAMPLE_RATE_HZ,
-                      ADS_NOTCH_FREQ_HZ,
-                      30.0f);
-
-    err = configure_ads1299_ch3_ecg_500sps_bias();
-    if (err) {
-        printk("ADS1299 ECG config failed: %d\n", err);
-        return err;
-    }
+    err = configure_ads1299_ch34();
+    if (err) return err;
 
     err = ads1299_start_conversions();
-    if (err) {
-        printk("ADS1299 start conversions failed: %d\n", err);
-        return err;
+    if (err) return err;
+
+    /* Discard 5 valid startup frames before the worker is armed. */
+    int good = 0;
+    for (int attempts = 0; attempts < 20 && good < 5; attempts++) {
+        int32_t c3 = 0, c4 = 0;
+        if (read_ch34_sample(&c3, &c4, NULL) == 0) good++;
+    }
+    if (good < 5) {
+        printk("Startup failed: %d/5 valid frames\n", good);
+        ads1299_stop_conversions();
+        return -EIO;
     }
 
-    /*
-     * Discard first few frames after START/RDATAC.
-     */
-    for (int i = 0; i < 5; i++) {
-        int32_t dummy_raw = 0;
-        int32_t dummy_uv = 0;
-        read_ch3_sample(&dummy_raw, &dummy_uv);
-    }
-
-    printk("ADS streaming started\n");
+    atomic_set(&acquisition_enabled, 1);
+    k_sem_reset(&acquisition_stopped_sem);
+    k_sem_give(&acquisition_start_sem);
+    printk("ADS streaming started (SPI acquisition thread priority 2)\n");
     return 0;
 }
 
 static void stop_ads_streaming(void)
 {
     printk("Stopping ADS1299 streaming...\n");
+    atomic_set(&acquisition_enabled, 0);
+    /* Worker waits at most 20 ms on DRDY; never race a SPI transfer. */
+    k_sem_take(&acquisition_stopped_sem, K_FOREVER);
     ads1299_stop_conversions();
+    timing_report();
+    report_acquisition_stats();
+    k_msgq_purge(&eeg_queue);
     printk("ADS streaming stopped\n");
 }
 
@@ -387,136 +522,106 @@ int main(void)
 {
     int err;
     bool streaming = false;
-    uint32_t sample_counter = 0;
+    uint32_t processed_samples = 0;
+    uint32_t last_rms_report = 0;
+    uint8_t id = 0, config1 = 0, config2 = 0, config3 = 0;
 
-    uint8_t id = 0;
-    uint8_t config1 = 0;
-    uint8_t config2 = 0;
-    uint8_t config3 = 0;
-
-    printk("Soft NeuroKit ADS1299 + BLE ECG START/STOP APP\n");
-
-    /*
-     * Initialize ADS1299 first.
-     */
+    printk("Soft NeuroKit: 250 SPS threaded ADS1299 + BLE\n");
     err = ads1299_init();
     if (err) {
         printk("ads1299_init failed: %d\n", err);
         return 0;
     }
-
-    /*
-     * Confirm ADS1299 communication.
-     *
-     * Expected baseline for current working SPI mode:
-     *   ID      = 0x3E
-     *   CONFIG1 = 0x96
-     *   CONFIG2 = 0xC0
-     *   CONFIG3 = 0x60
-     */
     ads1299_read_id(&id);
     ads1299_read_reg(ADS_REG_CONFIG1, &config1);
     ads1299_read_reg(ADS_REG_CONFIG2, &config2);
     ads1299_read_reg(ADS_REG_CONFIG3, &config3);
-
-    printk("ADS baseline: ID=0x%02X CONFIG1=0x%02X CONFIG2=0x%02X CONFIG3=0x%02X\n",
+    printk("ADS baseline: ID=0x%02X CFG1=0x%02X CFG2=0x%02X CFG3=0x%02X\n",
            id, config1, config2, config3);
 
-    /*
-     * Initialize BLE.
-     *
-     * Mobile app enables notifications to start streaming.
-     */
     err = ble_init();
     if (err) {
         printk("ble_init failed: %d\n", err);
         return 0;
     }
 
-    printk("Ready. Enable BLE notifications to START ECG streaming.\n");
-    printk("Disable BLE notifications or disconnect to STOP streaming.\n");
+    /* Give acquisition priority 2 precedence over this BLE consumer. */
+    k_thread_priority_set(k_current_get(), 5);
+    printk("Enable BLE notifications to START; disable to STOP.\n");
 
     while (1) {
-        /*
-         * START command from BLE notification enable.
-         */
-        if (ble_start_requested()) {
-            ble_clear_start_request();
-            ble_clear_stop_request();
-
-            if (!streaming) {
-                err = start_ads_streaming();
-                if (!err) {
-                    streaming = true;
-                    sample_counter = 0;
-                }
-            }
-        }
-
-        /*
-         * STOP command from BLE notification disable or disconnect.
-         */
         if (ble_stop_requested()) {
             ble_clear_stop_request();
-
             if (streaming) {
                 stop_ads_streaming();
                 streaming = false;
             }
         }
 
-        /*
-         * If connected and notifications are enabled, stream CH3.
-         */
-        if (streaming && ble_is_connected() && ble_notifications_enabled()) {
-            int32_t ch3_raw = 0;
-            int32_t ch3_uv = 0;
-
-            err = read_ch3_sample(&ch3_raw, &ch3_uv);
-            if (err) {
-                printk("CH3 read failed: %d\n", err);
-                k_msleep(10);
-                continue;
+        if (ble_start_requested()) {
+            ble_clear_start_request();
+            if (!streaming && ble_is_connected() && ble_notifications_enabled()) {
+                err = start_ads_streaming();
+                if (!err) {
+                    streaming = true;
+                    processed_samples = 0;
+                    last_rms_report = 0;
+                }
             }
+        }
 
-            /*
-             * Print ADS1299 CH3 signal to terminal.
-             *
-             * raw         = signed 24-bit ADS1299 ADC count
-             * filtered_uV = microvolts after conversion + 60 Hz notch
-             */
-            if ((sample_counter % PRINT_EVERY_N_SAMPLES) == 0) {
-                printk("ADS CH3 sample=%u raw=%d filtered_uV=%d\n",
-                       sample_counter,
-                       ch3_raw,
-                       ch3_uv);
-            }
-
-            sample_counter++;
-
-            /*
-             * Current BLE payload format expects CH3 + CH4.
-             *
-             * We only use CH3 right now:
-             *   CH3 = filtered microvolts
-             *   CH4 = 0
-             */
-            err = ble_send_ch34(ch3_uv, 0);
-
-            /*
-             * BLE may return -EAGAIN/-ENOMEM if the controller is busy.
-             * Do not stop streaming for transient notify failures.
-             */
-            if (err && err != -EAGAIN && err != -ENOMEM) {
-                printk("BLE notify failed: %d\n", err);
-            }
-        } else {
-            /*
-             * Idle while waiting for BLE command.
-             */
+        if (!streaming) {
             k_msleep(20);
+            continue;
+        }
+
+        if (!ble_is_connected() || !ble_notifications_enabled()) {
+            stop_ads_streaming();
+            streaming = false;
+            continue;
+        }
+
+        eeg_sample_t sample;
+        if (k_msgq_get(&eeg_queue, &sample, K_MSEC(10)) != 0) {
+            continue;
+        }
+
+        /* SPI timing and filtering are measured/computed in acquisition thread. */
+        if ((processed_samples % PRINT_EVERY_N_SAMPLES) == 0U) {
+            printk("ADS sample=%u CH3 raw=%d filtered_uV=%d | "
+                   "CH4 raw=%d filtered_uV=%d\n",
+                   (unsigned int)processed_samples,
+                   (int)sample.ch3_raw,
+                   (int)sample.ch3_filtered_uv,
+                   (int)sample.ch4_raw,
+                   (int)sample.ch4_filtered_uv);
+        }
+        processed_samples++;
+        uint32_t report_id = (uint32_t)atomic_get(&rms_report_number);
+        if (report_id != last_rms_report) {
+            last_rms_report = report_id;
+            printk("RMS 20s window %u (AC, post-warmup): "
+                   "CH3 raw=%d filtered=%d uVrms | "
+                   "CH4 raw=%d filtered=%d uVrms\n",
+                   (unsigned int)report_id,
+                   (int)atomic_get(&rms_ch3_raw_uv),
+                   (int)atomic_get(&rms_ch3_filtered_uv),
+                   (int)atomic_get(&rms_ch4_raw_uv),
+                   (int)atomic_get(&rms_ch4_filtered_uv));
+        }
+        if ((processed_samples % TIMING_REPORT_SAMPLES) == 0U) {
+            timing_report();
+            report_acquisition_stats();
+        }
+
+        /* BLE retains two signed int32 filtered values; app must use gain 24. */
+        err = ble_send_ch34(sample.ch3_filtered_uv, sample.ch4_filtered_uv);
+        if (err && err != -EAGAIN && err != -ENOMEM && err != -EACCES && err != -ENOTCONN) {
+            /* Avoid repetitive notification failure printing. */
+            if ((processed_samples % 250U) == 0U) {
+                printk("BLE notify error: %d\n", err);
+            }
         }
     }
-
     return 0;
 }
