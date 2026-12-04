@@ -1,73 +1,200 @@
 #include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
 #include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/adc/nrf-saadc.h>
 
 / {
-	zephyr,user {
-		/*
-		 * ADS1299 control/status pins.
-		 *
-		 * DRDY is active-low from ADS1299.
-		 * RESET is active-low.
-		 * START is active-high.
-		 *
-		 * Current working wiring:
-		 *   ADS J3-15 SPI_DRDY  -> nRF P0.07
-		 *   ADS J3-8  /RESET    -> nRF P0.12
-		 *   ADS J3-14 SPI_START -> nRF P0.17 or your clean START GPIO
-		 *
-		 * IMPORTANT:
-		 * Use the nRF pin that actually gave START raw=0/1 control.
-		 * If you used P0.17 successfully, keep P0.17 here.
-		 */
-		drdy-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
-		reset-gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
-		start-gpios = <&gpio0 17 GPIO_ACTIVE_HIGH>;
-	};
+    zephyr,user {
+        /*
+         * Soft NeuroKit custom PCB
+         * Raytac MDBT50Q-1MV2 + ADS1299-4PAGR
+         *
+         * ADS1299 control and status pins:
+         * DRDY  -> P0.13 (active LOW)
+         * RESET -> P0.20 (active LOW)
+         * START -> P0.21 (active HIGH)
+         * PWDN  -> P0.22 (active LOW)
+         */
+
+        drdy-gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+        reset-gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+        start-gpios = <&gpio0 21 GPIO_ACTIVE_HIGH>;
+        pwdn-gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
+
+        /*
+         * Battery monitoring:
+         * Measurement -> P0.29 (AIN5)
+         * Enable      -> P0.30 (active HIGH)
+         */
+
+        battery-enable-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>;
+        io-channels = <&adc 0>;
+    };
 };
+
+/*
+ * Disable peripherals inherited from the DK
+ * board configuration.
+ */
+
+&uart0 {
+    status = "disabled";
+};
+
+&uart1 {
+    status = "disabled";
+};
+
+&qspi {
+    status = "disabled";
+};
+
+&pwm0 {
+    status = "disabled";
+};
+
+&i2c0 {
+    status = "disabled";
+};
+
+&i2c1 {
+    status = "disabled";
+};
+
+&spi0 {
+    status = "disabled";
+};
+
+&spi2 {
+    status = "disabled";
+};
+
+&spi3 {
+    status = "disabled";
+};
+
+/*
+ * Disable default DK LEDs and buttons.
+ */
+
+&{/leds} {
+    status = "disabled";
+};
+
+&{/buttons} {
+    status = "disabled";
+};
+
+&{/pwmleds} {
+    status = "disabled";
+};
+
+/*
+ * Remove DK-specific GPIO reservations.
+ *
+ * Preserve:
+ * P0.00 and P0.01 - external 32.768 kHz crystal
+ * P0.09 and P0.10 - NFC pins
+ * P0.18          - hardware reset
+ */
+
+&gpio0 {
+    status = "okay";
+
+    /delete-property/ gpio-reserved-ranges;
+    /delete-property/ gpio-line-names;
+
+    gpio-reserved-ranges = <0 2>, <9 2>, <18 1>;
+};
+
+/*
+ * Preserve hardware reset on P0.18.
+ */
+
+&uicr {
+    gpio-as-nreset;
+};
+
+/*
+ * Custom PCB SPI1 pin configuration.
+ *
+ * SCLK -> P0.17
+ * MOSI -> P0.24
+ * MISO -> P0.15
+ */
 
 &pinctrl {
-	spi1_default: spi1_default {
-		group1 {
-			/*
-			 * ADS1299 SPI wiring:
-			 *   ADS J3-3  SPI_CLK -> nRF P1.08 SCK
-			 *   ADS J3-11 SPI_IN  -> nRF P0.11 MOSI
-			 *   ADS J3-13 SPI_OUT -> nRF P0.08 MISO
-			 */
-			psels = <NRF_PSEL(SPIM_SCK, 1, 8)
-				 NRF_PSEL(SPIM_MOSI, 0, 11)
-				 NRF_PSEL(SPIM_MISO, 0, 8)>;
-		};
-	};
+    ads_spi1_default: ads_spi1_default {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK, 0, 17)
+                     NRF_PSEL(SPIM_MOSI, 0, 24)
+                     NRF_PSEL(SPIM_MISO, 0, 15)>;
+        };
+    };
 
-	spi1_sleep: spi1_sleep {
-		group1 {
-			psels = <NRF_PSEL(SPIM_SCK, 1, 8)
-				 NRF_PSEL(SPIM_MOSI, 0, 11)
-				 NRF_PSEL(SPIM_MISO, 0, 8)>;
-			low-power-enable;
-		};
-	};
+    ads_spi1_sleep: ads_spi1_sleep {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK, 0, 17)
+                     NRF_PSEL(SPIM_MOSI, 0, 24)
+                     NRF_PSEL(SPIM_MISO, 0, 15)>;
+
+            low-power-enable;
+        };
+    };
 };
+
+/*
+ * ADS1299 SPI peripheral.
+ *
+ * CS -> P0.19 (active LOW)
+ * Existing firmware uses manual GPIO CS control.
+ */
 
 &spi1 {
-	compatible = "nordic,nrf-spim";
-	status = "okay";
+    compatible = "nordic,nrf-spim";
+    status = "okay";
 
-	pinctrl-0 = <&spi1_default>;
-	pinctrl-1 = <&spi1_sleep>;
-	pinctrl-names = "default", "sleep";
+    pinctrl-0 = <&ads_spi1_default>;
+    pinctrl-1 = <&ads_spi1_sleep>;
+    pinctrl-names = "default", "sleep";
 
-	/*
-	 * IMPORTANT:
-	 * On ADS1299 board, CS worked when connected to J3 pin 1.
-	 * This depends on JP21 routing.
-	 *
-	 *   ADS J3-1 SPI_CS -> nRF P1.09
-	 */
-	cs-gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
+    cs-gpios = <&gpio0 19 GPIO_ACTIVE_LOW>;
 };
+
+/*
+ * GPIO interrupt support for ADS1299 DRDY.
+ */
 
 &gpiote {
     status = "okay";
+};
+
+/*
+ * Battery voltage measurement.
+ *
+ * P0.29 = SAADC AIN5
+ * Divider ratio = 1:2
+ * Internal reference = 0.6 V
+ * Gain = 1/6
+ * Resolution = 12 bits
+ */
+
+&adc {
+    status = "okay";
+
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    channel@0 {
+        reg = <0>;
+
+        zephyr,gain = "ADC_GAIN_1_6";
+        zephyr,reference = "ADC_REF_INTERNAL";
+
+        zephyr,acquisition-time =
+            <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 40)>;
+
+        zephyr,input-positive = <NRF_SAADC_AIN5>;
+        zephyr,resolution = <12>;
+    };
 };

@@ -15,6 +15,9 @@
 
 static const struct device *spi_dev = DEVICE_DT_GET(SPI1_NODE);
 
+static const struct gpio_dt_spec pwdn_gpio =
+    GPIO_DT_SPEC_GET(USER_NODE, pwdn_gpios);
+
 static const struct gpio_dt_spec reset_gpio =
     GPIO_DT_SPEC_GET(USER_NODE, reset_gpios);
 
@@ -61,19 +64,9 @@ static const struct gpio_dt_spec start_gpio =
 static const struct gpio_dt_spec cs_gpio =
     GPIO_DT_SPEC_GET_BY_IDX(SPI1_NODE, cs_gpios, 0);
 
-/*
- * ADS1299 SPI configuration.
- *
- * This is the mode that produced the correct baseline on your setup:
- *   ID      = 0x3E
- *   CONFIG1 = 0x96
- *   CONFIG2 = 0xC0
- *   CONFIG3 = 0x60
- *
- * If the readback appears shifted, the SPI mode is likely wrong.
- */
+/* ADS1299-4: SPI mode 1, conservative bring-up clock. */
 static const struct spi_config spi_cfg = {
-    .frequency = 1000000,
+    .frequency = 125000,
     .operation = SPI_WORD_SET(8) | SPI_TRANSFER_MSB | SPI_MODE_CPHA,
     .slave = 0,
 };
@@ -130,6 +123,9 @@ static void ads1299_print_pin_states(const char *label)
     printk("RESET raw=%d\n",
            gpio_pin_get_raw(reset_gpio.port, reset_gpio.pin));
 
+    printk("PWDN  raw=%d\n",
+           gpio_pin_get_raw(pwdn_gpio.port, pwdn_gpio.pin));
+
     printk("START raw=%d\n",
            gpio_pin_get_raw(start_gpio.port, start_gpio.pin));
 
@@ -176,7 +172,8 @@ static int ads_spi_transceive(uint8_t *tx, uint8_t *rx, size_t len)
 
     k_busy_wait(10);
 
-    ads_cs_high();
+    int cs_err = ads_cs_high();
+    if (!err) err = cs_err;
 
     if (err) {
         printk("spi_transceive failed: %d\n", err);
@@ -336,60 +333,13 @@ int ads1299_stop_conversions(void)
 
 int ads1299_read_data_frame(uint8_t *data, size_t len)
 {
-    int err;
-
-    if (data == NULL || len != 27) {
+    if (data == NULL || len != ADS_FRAME_BYTES) {
         return -EINVAL;
     }
 
-    /*
-     * ADS1299 RDATAC frame:
-     *   3 status bytes + 8 channels * 3 bytes = 27 bytes
-     *
-     * Even if only CH3 is used, the ADS1299 still outputs the full frame.
-     */
-    uint8_t tx[27] = { 0 };
-
-    struct spi_buf tx_buf = {
-        .buf = tx,
-        .len = sizeof(tx),
-    };
-
-    struct spi_buf rx_buf = {
-        .buf = data,
-        .len = len,
-    };
-
-    struct spi_buf_set tx_set = {
-        .buffers = &tx_buf,
-        .count = 1,
-    };
-
-    struct spi_buf_set rx_set = {
-        .buffers = &rx_buf,
-        .count = 1,
-    };
-
-    err = ads_cs_low();
-    if (err) {
-        printk("CS low failed during data frame read: %d\n", err);
-        return err;
-    }
-
-    k_busy_wait(10);
-
-    err = spi_transceive(spi_dev, &spi_cfg, &tx_set, &rx_set);
-
-    k_busy_wait(10);
-
-    ads_cs_high();
-
-    if (err) {
-        printk("Data frame read failed: %d\n", err);
-        return err;
-    }
-
-    return 0;
+    /* ADS1299-4: 3 status bytes + 4 channels * 3 bytes. */
+    uint8_t tx[ADS_FRAME_BYTES] = { 0 };
+    return ads_spi_transceive(tx, data, len);
 }
 
 int ads1299_init(void)
@@ -402,100 +352,78 @@ int ads1299_init(void)
     }
 
     if (!gpio_is_ready_dt(&reset_gpio) ||
-        !gpio_is_ready_dt(&drdy_gpio)  ||
+        !gpio_is_ready_dt(&drdy_gpio) ||
         !gpio_is_ready_dt(&start_gpio) ||
-        !gpio_is_ready_dt(&cs_gpio)) {
+        !gpio_is_ready_dt(&cs_gpio) ||
+        !gpio_is_ready_dt(&pwdn_gpio)) {
         printk("One or more GPIO devices not ready\n");
         return -ENODEV;
     }
 
-    /*
-     * OUTPUT | INPUT is used during bring-up/debug so raw pin state can be read.
-     */
-    err = gpio_pin_configure(reset_gpio.port,
-                             reset_gpio.pin,
-                             GPIO_OUTPUT | GPIO_INPUT);
-    if (err) {
-        printk("RESET configure failed: %d\n", err);
-        return err;
-    }
+    /* Raw initial levels. Keep input buffers enabled for diagnostics. */
+    err = gpio_pin_configure(cs_gpio.port, cs_gpio.pin,
+                             GPIO_OUTPUT_HIGH | GPIO_INPUT);
+    if (err) return err;
+    err = gpio_pin_configure(start_gpio.port, start_gpio.pin,
+                             GPIO_OUTPUT_LOW | GPIO_INPUT);
+    if (err) return err;
+    err = gpio_pin_configure(reset_gpio.port, reset_gpio.pin,
+                             GPIO_OUTPUT_LOW | GPIO_INPUT);
+    if (err) return err;
+    err = gpio_pin_configure(pwdn_gpio.port, pwdn_gpio.pin,
+                             GPIO_OUTPUT_LOW | GPIO_INPUT);
+    if (err) return err;
+    err = gpio_pin_configure_dt(&drdy_gpio, GPIO_INPUT);
+    if (err) return err;
 
-    err = gpio_pin_configure(start_gpio.port,
-                             start_gpio.pin,
-                             GPIO_OUTPUT | GPIO_INPUT);
-    if (err) {
-        printk("START configure failed: %d\n", err);
-        return err;
-    }
-
-    err = gpio_pin_configure(cs_gpio.port,
-                             cs_gpio.pin,
-                             GPIO_OUTPUT | GPIO_INPUT);
-    if (err) {
-        printk("CS configure failed: %d\n", err);
-        return err;
-    }
-
-    err = gpio_pin_configure(drdy_gpio.port,
-                             drdy_gpio.pin,
-                             GPIO_INPUT);
-    if (err) {
-        printk("DRDY configure failed: %d\n", err);
-        return err;
-    }
-
-    /* Devicetree must mark drdy-gpios as GPIO_ACTIVE_LOW.
-     * GPIO_INT_EDGE_TO_ACTIVE then means physical falling edge.
-     */
     gpio_init_callback(&drdy_cb, drdy_falling_callback, BIT(drdy_gpio.pin));
     err = gpio_add_callback(drdy_gpio.port, &drdy_cb);
     if (err) return err;
     err = gpio_pin_interrupt_configure_dt(&drdy_gpio, GPIO_INT_DISABLE);
     if (err) return err;
 
-    /*
-     * Safe idle state:
-     *   RESETB high = released from reset
-     *   START low   = conversions stopped
-     *   CS high     = SPI deselected
-     */
-    ads_reset_release();
-    ads_start_low();
-    ads_cs_high();
+    /* Assumes analog and digital supplies are already valid. */
+    k_msleep(200);
+    err = gpio_pin_set_raw(pwdn_gpio.port, pwdn_gpio.pin, 1);
+    if (err) return err;
+    err = ads_reset_release();
+    if (err) return err;
+    k_msleep(200);
 
-    k_msleep(20);
-
-    ads1299_print_pin_states("ADS1299 idle before reset:");
-
-    /*
-     * Hardware reset pulse.
-     */
-    ads_reset_assert();
+    err = ads_reset_assert();
+    if (err) return err;
     k_msleep(10);
-
-    ads_reset_release();
+    err = ads_reset_release();
+    if (err) return err;
     k_msleep(100);
 
-    ads1299_print_pin_states("ADS1299 after hardware reset:");
-
-    /*
-     * Software reset and stop continuous data mode before register writes.
-     */
     err = ads1299_send_command(ADS_CMD_RESET);
-    if (err) {
-        return err;
-    }
-
+    if (err) return err;
     k_msleep(20);
-
     err = ads1299_send_command(ADS_CMD_SDATAC);
-    if (err) {
-        return err;
-    }
-
+    if (err) return err;
     k_msleep(20);
 
-    ads1299_print_pin_states("ADS1299 init complete:");
+    uint8_t id = 0;
+    err = ads1299_read_id(&id);
+    if (err) return err;
+    if ((id & ADS_DEVICE_ID_MASK) != ADS_DEVICE_ID_EXPECTED) {
+        printk("Unexpected ADS1299-4 ID: 0x%02X\n", id);
+        return -EIO;
+    }
+    printk("ADS1299-4 ID verified: 0x%02X\n", id);
 
+    /* GPIO1-4 are grounded on this PCB: never drive them. */
+    err = ads1299_write_reg(ADS_REG_GPIO, ADS_GPIO_ALL_INPUTS);
+    if (err) return err;
+    uint8_t gpio_reg = 0;
+    err = ads1299_read_reg(ADS_REG_GPIO, &gpio_reg);
+    if (err) return err;
+    if ((gpio_reg & ADS_GPIO_DIRECTION_MASK) != ADS_GPIO_ALL_INPUTS) {
+        printk("ADS1299 GPIO direction verification failed\n");
+        return -EIO;
+    }
+
+    ads1299_print_pin_states("ADS1299-4 init complete:");
     return 0;
 }

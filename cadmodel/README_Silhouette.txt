@@ -1,4 +1,4 @@
-SD 이마 패치 Plan A v1 — Silhouette 커팅 파일 (AgNW 인쇄 단계)          2026-11-18
+houSD 이마 패치 Plan A v1 — Silhouette 커팅 파일 (AgNW 인쇄 단계)          2026-11-18
 
 [파일]
   SIL_1_Tegaderm_base   베이스 Tegaderm: 패치 외곽 + 창 Ø8 ×4, 쿠폰 T 외곽

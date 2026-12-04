@@ -1,7 +1,7 @@
 /*
- * Soft NeuroKit — ADS1299 dual-channel EEG-style BENCH acquisition
+ * Soft NeuroKit — custom PCB ADS1299-4 dual-channel BENCH acquisition
  *
- * CH3 and CH4: normal inputs, PGA gain 24, shared SRB1 reference.
+ * CH3 and CH4: PGA gain 24; selectable internal test / shared SRB1 bench input.
  * 250 SPS, 0.1 Hz high-pass + 50 Hz low-pass, threaded SPI, BLE.
  *
  * BENCH / SIMULATED INPUTS ONLY. The TI ADS1299EEG-FE EVM is not
@@ -9,7 +9,7 @@
  * device needs separately validated isolation, electrode protection,
  * bias drive, and electrical-safety design.
  *
- * For the unipolar EVM setup, confirm the hardware reference
+ * For the custom PCB, confirm the hardware reference
  * routing and valid input common-mode before connecting any source.
  */
 #include <zephyr/kernel.h>
@@ -24,6 +24,17 @@
 #include "ads1299.h"
 #include "ble.h"
 
+#include <zephyr/drivers/gpio.h>
+
+/* 1: internal test, 0: external bench input, 2: internal short. */
+#define ADS_INPUT_MODE 0
+#if ADS_INPUT_MODE < 0 || ADS_INPUT_MODE > 2
+#error Invalid ADS_INPUT_MODE
+#endif
+
+static const struct gpio_dt_spec battery_enable =
+    GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), battery_enable_gpios);
+
 #define ADS_SAMPLE_RATE_HZ          250U
 #define ADS_VREF_VOLTS              4.5
 #define ADS_GAIN                    24.0
@@ -36,6 +47,26 @@
 /* ADS1299 setup for a dual-channel, shared-reference bench test. */
 #define ADS_CFG1_250_SPS            0x96
 #define ADS_CFG2_NORMAL             0xC0
+#define ADS_CFG2_INTERNAL_TEST      0xD0
+#define ADS_CH_GAIN24_TEST          0x65
+#define ADS_CH_GAIN24_SHORT         0x61
+
+#if ADS_INPUT_MODE == 1
+#define ADS_ACTIVE_CONFIG2 ADS_CFG2_INTERNAL_TEST
+#define ADS_ACTIVE_CHSET ADS_CH_GAIN24_TEST
+#define ADS_ACTIVE_MISC1 0x00
+#define ADS_MODE_NAME "internal test"
+#elif ADS_INPUT_MODE == 2
+#define ADS_ACTIVE_CONFIG2 ADS_CFG2_NORMAL
+#define ADS_ACTIVE_CHSET ADS_CH_GAIN24_SHORT
+#define ADS_ACTIVE_MISC1 0x00
+#define ADS_MODE_NAME "internal short"
+#else
+#define ADS_ACTIVE_CONFIG2 ADS_CFG2_NORMAL
+#define ADS_ACTIVE_CHSET ADS_CH_GAIN24_NORMAL
+#define ADS_ACTIVE_MISC1 ADS_MISC1_SRB1_ENABLE
+#define ADS_MODE_NAME "external SRB1 bench input"
+#endif
 #define ADS_CFG3_REF_BUFFER_ON      0xE0  /* Bias amplifier OFF */
 #define ADS_CH_GAIN24_NORMAL        0x60
 #define ADS_CH_POWERDOWN_SHORTED    0x81
@@ -54,7 +85,7 @@
  * Each section uses: y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2]
  *                          - a1*y[n-1] - a2*y[n-2].
  * Changing the sampling rate or cutoff frequencies requires new coefficients.
- * The filters operate on converted microvolts; BLE still sends RAW counts.
+ * The filters operate on converted microvolts; BLE sends filtered integer microvolt values.
  * Filtering and local RMS measurements run before BLE queueing.
  */
 typedef struct {
@@ -196,7 +227,7 @@ static void timing_report(void)
 }
 
 /*
- * Configure both channels for gain-24 normal inputs referenced to SRB1.
+ * Configure both channels for gain 24 in the selected bench mode.
  * The bias amplifier and lead-off current sources remain disabled.
  * Register settings do not provide electrode safety or analog biasing.
  */
@@ -212,20 +243,17 @@ static int configure_ads1299_ch34(void)
     } settings[] = {
         { ADS_REG_CONFIG3,    ADS_CFG3_REF_BUFFER_ON,   "CONFIG3" },
         { ADS_REG_CONFIG1,    ADS_CFG1_250_SPS,        "CONFIG1" },
-        { ADS_REG_CONFIG2,    ADS_CFG2_NORMAL,         "CONFIG2" },
+        { ADS_REG_CONFIG2,    ADS_ACTIVE_CONFIG2,         "CONFIG2" },
         { ADS_REG_CH1SET,     ADS_CH_POWERDOWN_SHORTED,"CH1SET" },
         { ADS_REG_CH2SET,     ADS_CH_POWERDOWN_SHORTED,"CH2SET" },
-        { ADS_REG_CH3SET,     ADS_CH_GAIN24_NORMAL,    "CH3SET" },
-        { ADS_REG_CH4SET,     ADS_CH_GAIN24_NORMAL,    "CH4SET" },
-        { ADS_REG_CH5SET,     ADS_CH_POWERDOWN_SHORTED,"CH5SET" },
-        { ADS_REG_CH6SET,     ADS_CH_POWERDOWN_SHORTED,"CH6SET" },
-        { ADS_REG_CH7SET,     ADS_CH_POWERDOWN_SHORTED,"CH7SET" },
-        { ADS_REG_CH8SET,     ADS_CH_POWERDOWN_SHORTED,"CH8SET" },  
+        { ADS_REG_CH3SET,     ADS_ACTIVE_CHSET,    "CH3SET" },
+        { ADS_REG_CH4SET,     ADS_ACTIVE_CHSET,    "CH4SET" },
         { ADS_REG_LOFF,       0x00,                    "LOFF" },
         { ADS_REG_LOFF_SENSP, 0x00,                    "LOFF_SENSP" },
         { ADS_REG_LOFF_SENSN, 0x00,                    "LOFF_SENSN" },
         { ADS_REG_LOFF_FLIP,  0x00,                    "LOFF_FLIP" },
-        { ADS_REG_MISC1,      ADS_MISC1_SRB1_ENABLE,  "MISC1" },
+        { ADS_REG_GPIO,       ADS_GPIO_ALL_INPUTS,    "GPIO" },
+        { ADS_REG_MISC1,      ADS_ACTIVE_MISC1,  "MISC1" },
         { ADS_REG_BIAS_SENSP, ADS_BIAS_SENS_DISABLED,  "BIAS_SENSP" },
         { ADS_REG_BIAS_SENSN, ADS_BIAS_SENS_DISABLED,  "BIAS_SENSN" },
     };
@@ -238,7 +266,7 @@ static int configure_ads1299_ch34(void)
         const uint8_t reg = settings[i].reg;
         err = ads1299_write_reg(reg, settings[i].value);
         if (err) {
-            printk("ADS1299 write %s (0x%02X) failed: %d\\n",
+            printk("ADS1299 write %s (0x%02X) failed: %d\n",
                    settings[i].name, (unsigned int)reg, err);
             return err;
         }
@@ -250,7 +278,8 @@ static int configure_ads1299_ch34(void)
     /* Verify the critical operating registers. */
     const uint8_t critical[] = {
         ADS_REG_CONFIG1, ADS_REG_CONFIG2, ADS_REG_CONFIG3,
-        ADS_REG_CH3SET, ADS_REG_CH4SET, ADS_REG_MISC1,
+        ADS_REG_CH1SET, ADS_REG_CH2SET, ADS_REG_CH3SET, ADS_REG_CH4SET,
+        ADS_REG_GPIO, ADS_REG_MISC1,
         ADS_REG_BIAS_SENSP, ADS_REG_BIAS_SENSN
     };
     for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); ++i) {
@@ -259,18 +288,19 @@ static int configure_ads1299_ch34(void)
             if (settings[j].reg != reg) continue;
             err = ads1299_read_reg(reg, &check);
             if (err) return err;
-            if (check != settings[j].value) {
-                printk("%s mismatch: read=0x%02X expected=0x%02X\\n",
+            uint8_t mask = (reg == ADS_REG_GPIO) ? ADS_GPIO_DIRECTION_MASK : 0xFF;
+            if ((check & mask) != (settings[j].value & mask)) {
+                printk("%s mismatch: read=0x%02X expected=0x%02X\n",
                        settings[j].name, (unsigned int)check,
                        (unsigned int)settings[j].value);
                 return -EIO;
             }
-            printk("RREG reg=0x%02X value=0x%02X\\n",
+            printk("RREG reg=0x%02X value=0x%02X\n",
                    (unsigned int)reg, (unsigned int)check);
             break;
         }
     }
-    printk("ADS BENCH EEG: CH3/CH4 normal gain 24, SRB1 enabled, bias amp OFF\\n");
+    printk("ADS1299-4: CH3/CH4 gain 24, %s, bias amp OFF\n", ADS_MODE_NAME);
     return 0;
 }
 
@@ -383,7 +413,7 @@ static void rms_reset(void)
 static int read_ch34_sample(int32_t *ch3, int32_t *ch4,
                             uint32_t *edge_cycles)
 {
-    uint8_t rx[27];
+    uint8_t rx[ADS_FRAME_BYTES];
     int err = ads1299_wait_drdy_event(DRDY_TIMEOUT_MS, edge_cycles);
     if (err) return err;
 
@@ -391,8 +421,8 @@ static int read_ch34_sample(int32_t *ch3, int32_t *ch4,
     if (err) return err;
     if ((rx[0] & 0xF0U) != 0xC0U) return -EIO;
 
-    *ch3 = sign_extend_24(rx[9], rx[10], rx[11]);
-    *ch4 = sign_extend_24(rx[12], rx[13], rx[14]);
+    *ch3 = sign_extend_24(rx[ADS_CH3_OFFSET], rx[ADS_CH3_OFFSET + 1], rx[ADS_CH3_OFFSET + 2]);
+    *ch4 = sign_extend_24(rx[ADS_CH4_OFFSET], rx[ADS_CH4_OFFSET + 1], rx[ADS_CH4_OFFSET + 2]);
     return 0;
 }
 
@@ -522,27 +552,55 @@ int main(void)
 {
     int err;
     bool streaming = false;
+    bool adc_ready = false;
     uint32_t processed_samples = 0;
     uint32_t last_rms_report = 0;
     uint8_t id = 0, config1 = 0, config2 = 0, config3 = 0;
 
-    printk("Soft NeuroKit: 250 SPS threaded ADS1299 + BLE\n");
-    err = ads1299_init();
-    if (err) {
-        printk("ads1299_init failed: %d\n", err);
+    printk("Soft NeuroKit CUSTOM PCB: ADS1299-4, 250 SPS, frame=%u bytes\n",
+           (unsigned int)ADS_FRAME_BYTES);
+    printk("Bench mode: %s\n", ADS_MODE_NAME);
+
+    /* Keep the battery divider disabled during EEG bring-up. */
+    if (!gpio_is_ready_dt(&battery_enable)) {
+        printk("Battery enable GPIO not ready\n");
         return 0;
     }
-    ads1299_read_id(&id);
-    ads1299_read_reg(ADS_REG_CONFIG1, &config1);
-    ads1299_read_reg(ADS_REG_CONFIG2, &config2);
-    ads1299_read_reg(ADS_REG_CONFIG3, &config3);
-    printk("ADS baseline: ID=0x%02X CFG1=0x%02X CFG2=0x%02X CFG3=0x%02X\n",
-           id, config1, config2, config3);
+    err = gpio_pin_configure_dt(&battery_enable, GPIO_OUTPUT_INACTIVE);
+    if (err) {
+        printk("Battery enable GPIO configuration failed: %d\n", err);
+        return 0;
+    }
 
+    /* BLE remains available even if the ADC fails initialization. */
+    printk("DEBUG: Entering ble_init()\n");
     err = ble_init();
+    printk("DEBUG: ble_init() returned %d\n", err);
     if (err) {
         printk("ble_init failed: %d\n", err);
         return 0;
+    }
+    printk("BLE initialized\n");
+
+    printk("DEBUG: Entering ads1299_init()\n");
+    err = ads1299_init();
+    printk("DEBUG: ads1299_init() returned %d\n", err);
+    if (!err) err = ads1299_read_id(&id);
+    if (!err && (id & ADS_DEVICE_ID_MASK) != ADS_DEVICE_ID_EXPECTED)
+        err = -EIO;
+    if (!err) err = ads1299_read_reg(ADS_REG_CONFIG1, &config1);
+    if (!err) err = ads1299_read_reg(ADS_REG_CONFIG2, &config2);
+    if (!err) err = ads1299_read_reg(ADS_REG_CONFIG3, &config3);
+    if (!err) {
+        printk("ADS baseline: ID=0x%02X CFG1=0x%02X CFG2=0x%02X CFG3=0x%02X\n",
+               id, config1, config2, config3);
+        err = configure_ads1299_ch34();
+    }
+    adc_ready = (err == 0);
+    if (!adc_ready) {
+        printk("ADC bring-up failed: %d; streaming disabled until reset\n", err);
+    } else {
+        printk("ADS1299-4 register verification PASS\n");
     }
 
     /* Give acquisition priority 2 precedence over this BLE consumer. */
@@ -560,7 +618,7 @@ int main(void)
 
         if (ble_start_requested()) {
             ble_clear_start_request();
-            if (!streaming && ble_is_connected() && ble_notifications_enabled()) {
+            if (adc_ready && !streaming && ble_is_connected() && ble_notifications_enabled()) {
                 err = start_ads_streaming();
                 if (!err) {
                     streaming = true;
@@ -614,7 +672,7 @@ int main(void)
             report_acquisition_stats();
         }
 
-        /* BLE retains two signed int32 filtered values; app must use gain 24. */
+        /* Preserve existing BLE payload: two signed int32 filtered microvolt values. */
         err = ble_send_ch34(sample.ch3_filtered_uv, sample.ch4_filtered_uv);
         if (err && err != -EAGAIN && err != -ENOMEM && err != -EACCES && err != -ENOTCONN) {
             /* Avoid repetitive notification failure printing. */
