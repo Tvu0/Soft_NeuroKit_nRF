@@ -5,3 +5,8 @@ Setup before git pull: https://www.youtube.com/watch?v=EAJdOqsL9m8
 
 VsCode -> Open Nordic_BLE_EEG -> Add build configuration -> select nRF52840 & prj.conf -> Build all -> Flash all
 
+Use main branch if using nRF development board
+Use PCB branch if using pcb 
+
+If mobile app is not available, PCB branch contain the python terminal to check the BLE data coming from the pcb.
+
