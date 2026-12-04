@@ -9,5 +9,5 @@ Use main branch if using nRF development board
 
 Use PCB branch if using pcb 
 
-If mobile app is not available, PCB branch contain the python terminal to check the BLE data coming from the pcb.
+If mobile app is not available, PCB branch contain the python terminal (pcb_terminal.py) to check the BLE data coming from the pcb.
 
